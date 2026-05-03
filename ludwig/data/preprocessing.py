@@ -14,6 +14,7 @@
 # limitations under the License.
 # ==============================================================================
 import contextlib
+import copy
 import logging
 import warnings
 from abc import ABC, abstractmethod
@@ -2347,7 +2348,7 @@ def preprocess_for_prediction(
         raise ValueError("No training data is provided!")
 
     if isinstance(dataset, Dataset):
-        return dataset, training_set_metadata
+        return dataset, copy.deepcopy(training_set_metadata) if training_set_metadata is not None else None
 
     # preload ludwig and HF datasets
     dataset, _, _, _ = load_dataset_uris(dataset, None, None, None, backend)
@@ -2422,10 +2423,9 @@ def preprocess_for_prediction(
             training_set, test_set, validation_set, training_set_metadata = processed
     else:
         processed = data_format_processor.preprocess_for_prediction(
-            config_dict, dataset, features, preprocessing_params, training_set_metadata, backend, callbacks
+            config_dict, dataset, features, preprocessing_params, copy.deepcopy(training_set_metadata) if training_set_metadata is not None else None, backend, callbacks
         )
         dataset, training_set_metadata, new_cache_fp = processed
-        training_set_metadata = training_set_metadata.copy()
 
         if new_cache_fp:
             training_set_metadata[DATA_TRAIN_PARQUET_FP] = new_cache_fp
