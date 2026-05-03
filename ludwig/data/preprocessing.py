@@ -66,7 +66,14 @@ from ludwig.features.feature_registries import get_base_type_registry
 from ludwig.models.embedder import create_embed_batch_size_evaluator, create_embed_transform_fn
 from ludwig.schema.encoders.utils import get_encoder_cls
 from ludwig.schema.model_types.base import ModelConfig
-from ludwig.types import FeatureConfigDict, ModelConfigDict, PreprocessingConfigDict, TrainingSetMetadataDict
+from ludwig.types import (
+    FeatureConfigDict,
+    ModelConfigDict,
+    PreprocessingConfigDict,
+    SplitDataFrames,
+    TrainingPreprocessOutput,
+    TrainingSetMetadataDict,
+)
 from ludwig.utils import data_utils, strings_utils
 from ludwig.utils.backward_compatibility import upgrade_metadata
 from ludwig.utils.data_utils import DATA_TRAIN_HDF5_FP  # legacy, kept for backward compat
@@ -2040,51 +2047,112 @@ def preprocess_for_training(
                     cached = True
             training_set, test_set, validation_set, training_set_metadata = processed
 
-        with backend.storage.cache.use_credentials() if cached else contextlib.nullcontext():
-            logger.debug("create training dataset")
-            training_dataset = backend.dataset_manager.create(training_set, config_dict, training_set_metadata)
-            training_set_size = len(training_dataset)
-            if training_set_size == 0:
-                raise ValueError("Training data is empty following preprocessing.")
-            elif training_set_size < MIN_DATASET_SPLIT_ROWS:
-                raise ValueError(
-                    f"Training dataset has only {training_set_size} rows following preprocessing, need"
-                    f" at least {MIN_DATASET_SPLIT_ROWS} to compute metrics."
+        split_dfs = SplitDataFrames(train=training_set, validation=validation_set, test=test_set)
+
+        training_dataset, validation_dataset, test_dataset = _create_split_datasets(
+            split_dfs=split_dfs,
+            config_dict=config_dict,
+            training_set_metadata=training_set_metadata,
+            backend=backend,
+            cached=cached,
+        )
+
+        return TrainingPreprocessOutput(
+            training_dataset=training_dataset,
+            validation_dataset=validation_dataset,
+            test_dataset=test_dataset,
+            training_set_metadata=training_set_metadata,
+        ).to_tuple()
+
+
+@DeveloperAPI
+def _create_split_datasets(
+    split_dfs: SplitDataFrames,
+    config_dict: ModelConfigDict,
+    training_set_metadata: TrainingSetMetadataDict,
+    backend: Backend,
+    cached: bool = False,
+) -> tuple[Dataset, Dataset | None, Dataset | None]:
+    """Convert processed DataFrames to Dataset objects using DatasetManager.
+
+    This function encapsulates the boundary between processed DataFrames and
+    final Dataset objects. It calls backend.dataset_manager.create() for each
+    non-None DataFrame, with proper validation for empty/small datasets.
+
+    Data Flow:
+    SplitDataFrames (train_df, validation_df, test_df)
+         ↓
+    backend.dataset_manager.create()
+         ↓
+    TrainingPreprocessOutput (training_dataset, validation_dataset, test_dataset, metadata)
+
+    Args:
+        split_dfs: SplitDataFrames containing processed train/validation/test DataFrames
+        config_dict: Model configuration dict
+        training_set_metadata: Metadata to use for creating Datasets
+            - This metadata determines vocabulary, normalization, etc.
+            - In training: computed from training data
+            - In prediction: REUSED from training (not recomputed)
+        backend: Backend for creating DatasetManager
+        cached: Whether using cached data (affects storage credentials)
+
+    Returns:
+        Tuple of (training_dataset, validation_dataset, test_dataset)
+
+    Raises:
+        ValueError: If training_dataset is empty or too small to compute metrics
+    """
+    with backend.storage.cache.use_credentials() if cached else contextlib.nullcontext():
+        logger.debug("create training dataset")
+        training_dataset = backend.dataset_manager.create(
+            split_dfs.train, config_dict, training_set_metadata
+        )
+        training_set_size = len(training_dataset)
+        if training_set_size == 0:
+            raise ValueError("Training data is empty following preprocessing.")
+        elif training_set_size < MIN_DATASET_SPLIT_ROWS:
+            raise ValueError(
+                f"Training dataset has only {training_set_size} rows following preprocessing, need"
+                f" at least {MIN_DATASET_SPLIT_ROWS} to compute metrics."
+            )
+
+        validation_dataset = None
+        if split_dfs.validation is not None:
+            logger.debug("create validation dataset")
+            validation_dataset = backend.dataset_manager.create(
+                split_dfs.validation, config_dict, training_set_metadata
+            )
+            validation_set_size = len(validation_dataset)
+            if validation_set_size == 0:
+                logger.warning(
+                    "Validation set empty. If this is unintentional, please check the preprocessing configuration."
+                )
+                validation_dataset = None
+            elif validation_set_size < MIN_DATASET_SPLIT_ROWS:
+                logger.warning(
+                    f"Validation set too small to compute metrics. Need at least {MIN_DATASET_SPLIT_ROWS} rows, got"
+                    f" {validation_set_size} after preprocessing."
                 )
 
-            validation_dataset = None
-            if validation_set is not None:
-                logger.debug("create validation dataset")
-                validation_dataset = backend.dataset_manager.create(validation_set, config_dict, training_set_metadata)
-                validation_set_size = len(validation_dataset)
-                if validation_set_size == 0:
-                    logger.warning(
-                        "Validation set empty. If this is unintentional, please check the preprocessing configuration."
-                    )
-                    validation_dataset = None
-                elif validation_set_size < MIN_DATASET_SPLIT_ROWS:
-                    logger.warning(
-                        f"Validation set too small to compute metrics. Need at least {MIN_DATASET_SPLIT_ROWS} rows, got"
-                        f" {validation_set_size} after preprocessing."
-                    )
+        test_dataset = None
+        if split_dfs.test is not None:
+            logger.debug("create test dataset")
+            test_dataset = backend.dataset_manager.create(
+                split_dfs.test, config_dict, training_set_metadata
+            )
+            test_set_size = len(test_dataset)
+            if test_set_size == 0:
+                logger.warning(
+                    "Test set empty. If this is unintentional, please check the preprocessing configuration."
+                )
+                test_dataset = None
+            elif test_set_size < MIN_DATASET_SPLIT_ROWS:
+                logger.warning(
+                    f"Test set too small to compute metrics. Need at least {MIN_DATASET_SPLIT_ROWS} rows, got"
+                    f" {test_set_size} after preprocessing."
+                )
 
-            test_dataset = None
-            if test_set is not None:
-                logger.debug("create test dataset")
-                test_dataset = backend.dataset_manager.create(test_set, config_dict, training_set_metadata)
-                test_set_size = len(test_dataset)
-                if test_set_size == 0:
-                    logger.warning(
-                        "Test set empty. If this is unintentional, please check the preprocessing configuration."
-                    )
-                    test_dataset = None
-                elif test_set_size < MIN_DATASET_SPLIT_ROWS:
-                    logger.warning(
-                        f"Test set too small to compute metrics. Need at least {MIN_DATASET_SPLIT_ROWS} rows, got"
-                        f" {test_set_size} after preprocessing."
-                    )
-
-        return (training_dataset, validation_dataset, test_dataset, training_set_metadata)
+    return (training_dataset, validation_dataset, test_dataset)
 
 
 def _preprocess_file_for_training(
