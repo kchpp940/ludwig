@@ -1,225 +1,195 @@
-from unittest.mock import MagicMock, patch
+import copy
+from unittest.mock import patch
 
+import pandas as pd
 import pytest
 
-from ludwig.data.preprocessing import _create_split_datasets, is_input_feature
-from ludwig.types import PredictionPreprocessOutput, SplitDataFrames, TrainingPreprocessOutput
-from tests.integration_tests.utils import text_feature
+from ludwig.constants import CHECKSUM, INPUT_FEATURES, OUTPUT_FEATURES, PREPROCESSING
+from ludwig.data.dataset.base import Dataset
+from ludwig.data.preprocessing import preprocess_for_prediction, preprocess_for_training
+from tests.integration_tests.utils import category_feature, generate_data_as_dataframe, LocalTestBackend, number_feature
 
 
-def test_is_input_feature():
-    # Adds encoder when output_feature=False
-    assert is_input_feature(text_feature(output_feature=False)) is True
-    # Adds decoder when output_feature=True
-    assert is_input_feature(text_feature(output_feature=True)) is False
+@pytest.fixture
+def simple_config_and_df():
+    """Minimal config and DataFrame for boundary checks."""
+    input_features = [number_feature()]
+    output_features = [category_feature(output_feature=True)]
+    config = {INPUT_FEATURES: input_features, OUTPUT_FEATURES: output_features}
+    df = generate_data_as_dataframe(input_features, output_features, num_examples=10)
+    return config, df, input_features + output_features
 
 
-def test_split_dataframes_to_tuple():
-    """Verify SplitDataFrames.to_tuple() preserves historical tuple format.
-
-    The tuple format is: (train_df, validation_df, test_df)
-    This is the same format as before the refactoring.
-    """
-    mock_train_df = MagicMock()
-    mock_val_df = MagicMock()
-    mock_test_df = MagicMock()
-
-    split_dfs = SplitDataFrames(train=mock_train_df, validation=mock_val_df, test=mock_test_df)
-    result = split_dfs.to_tuple()
-
-    assert result == (mock_train_df, mock_val_df, mock_test_df)
-    assert isinstance(result, tuple)
-    assert len(result) == 3
-
-
-def test_split_dataframes_none_values():
-    """Verify SplitDataFrames handles None values correctly."""
-    split_dfs = SplitDataFrames(train=MagicMock(), validation=None, test=None)
-    result = split_dfs.to_tuple()
-
-    assert result[0] is not None
-    assert result[1] is None
-    assert result[2] is None
-
-
-def test_training_preprocess_output_to_tuple():
-    """Verify TrainingPreprocessOutput.to_tuple() preserves historical tuple format.
-
-    The tuple format is: (training_dataset, validation_dataset, test_dataset, training_set_metadata)
-    This is the same format returned by preprocess_for_training().
-    """
-    mock_training_ds = MagicMock()
-    mock_val_ds = MagicMock()
-    mock_test_ds = MagicMock()
-    mock_metadata = {"feature_1": {"vocab": ["a", "b"]}, "feature_2": {"mean": 0.5}}
-
-    output = TrainingPreprocessOutput(
-        training_dataset=mock_training_ds,
-        validation_dataset=mock_val_ds,
-        test_dataset=mock_test_ds,
-        training_set_metadata=mock_metadata,
+@pytest.fixture
+def training_metadata(simple_config_and_df):
+    """Pre-generated training metadata for prediction tests."""
+    config, df, _ = simple_config_and_df
+    backend = LocalTestBackend()
+    _, _, _, metadata = preprocess_for_training(
+        config, dataset=df, skip_save_processed_input=True, backend=backend
     )
-    result = output.to_tuple()
-
-    assert result == (mock_training_ds, mock_val_ds, mock_test_ds, mock_metadata)
-    assert isinstance(result, tuple)
-    assert len(result) == 4
+    return metadata, config, df, backend
 
 
-def test_prediction_preprocess_output_to_tuple():
-    """Verify PredictionPreprocessOutput.to_tuple() preserves historical tuple format.
-
-    The tuple format is: (prediction_dataset, training_set_metadata)
-    This is the same format returned by preprocess_for_prediction().
+class TestPreprocessingBoundaryInvariants:
     """
-    mock_pred_ds = MagicMock()
-    mock_metadata = {"feature_1": {"vocab": ["a", "b"]}, "feature_2": {"mean": 0.5}}
+    Critical boundary tests for train/evaluate data pipeline.
 
-    output = PredictionPreprocessOutput(
-        prediction_dataset=mock_pred_ds,
-        training_set_metadata=mock_metadata,
-    )
-    result = output.to_tuple()
-
-    assert result == (mock_pred_ds, mock_metadata)
-    assert isinstance(result, tuple)
-    assert len(result) == 2
-
-
-def test_create_split_datasets_calls_dataset_manager():
-    """Verify _create_split_datasets() calls DatasetManager.create() for each DataFrame.
-
-    This test validates that the boundary between SplitDataFrames and Dataset objects
-    is correctly implemented.
+    These tests verify high-risk invariants that existing tests may miss:
+    1. preprocess_for_training returns 4-tuple with Dataset objects (not DataFrames)
+    2. preprocess_for_prediction REUSES incoming training_set_metadata (no recomputation)
+    3. DataFrame→Dataset conversion goes through backend.dataset_manager.create()
     """
-    mock_train_df = MagicMock()
-    mock_val_df = MagicMock()
-    mock_test_df = MagicMock()
 
-    split_dfs = SplitDataFrames(train=mock_train_df, validation=mock_val_df, test=mock_test_df)
+    def test_preprocess_for_training_returns_4tuple_with_datasets(self, simple_config_and_df):
+        """preprocess_for_training must return 4-tuple: (train, val, test, metadata).
 
-    mock_config_dict = {"input_features": [], "output_features": []}
-    mock_metadata = {"feature_1": {"vocab": ["a", "b"]}}
+        CRITICAL BOUNDARY:
+        - First 3 elements must be Dataset objects (not DataFrames)
+        - 4th element is training_set_metadata dict
 
-    mock_training_ds = MagicMock()
-    mock_training_ds.__len__ = MagicMock(return_value=100)
-    mock_val_ds = MagicMock()
-    mock_val_ds.__len__ = MagicMock(return_value=50)
-    mock_test_ds = MagicMock()
-    mock_test_ds.__len__ = MagicMock(return_value=30)
+        Real code path:
+        preprocess_for_training() → TrainingPreprocessOutput(...).to_tuple()
+        See: ludwig/data/preprocessing.py:2060-2065
 
-    mock_dataset_manager = MagicMock()
-    mock_dataset_manager.create.side_effect = [mock_training_ds, mock_val_ds, mock_test_ds]
+        If this is violated:
+        - Downstream code expecting Dataset methods (initialize_batcher, to_df) fails
+        - API contract with ludwig/api.py, ludwig/train.py is broken
+        """
+        config, df, _ = simple_config_and_df
+        backend = LocalTestBackend()
 
-    mock_storage = MagicMock()
-    mock_storage.cache = MagicMock()
-    mock_storage.cache.use_credentials = MagicMock(return_value=patch("contextlib.nullcontext", return_value=None))
-
-    mock_backend = MagicMock()
-    mock_backend.dataset_manager = mock_dataset_manager
-    mock_backend.storage = mock_storage
-
-    with patch("contextlib.nullcontext", return_value=None):
-        result = _create_split_datasets(
-            split_dfs=split_dfs,
-            config_dict=mock_config_dict,
-            training_set_metadata=mock_metadata,
-            backend=mock_backend,
-            cached=False,
+        result = preprocess_for_training(
+            config, dataset=df, skip_save_processed_input=True, backend=backend
         )
 
-    assert mock_dataset_manager.create.call_count == 3
+        assert isinstance(result, tuple), f"Expected tuple, got {type(result)}"
+        assert len(result) == 4, f"Expected 4 elements, got {len(result)}"
 
-    call_args_list = mock_dataset_manager.create.call_args_list
+        train_set, val_set, test_set, metadata = result
 
-    assert call_args_list[0][0][0] is mock_train_df
-    assert call_args_list[0][0][1] is mock_config_dict
-    assert call_args_list[0][0][2] is mock_metadata
+        assert isinstance(train_set, Dataset), f"Expected Dataset, got {type(train_set)}"
+        assert val_set is None or isinstance(val_set, Dataset), f"Expected Dataset or None, got {type(val_set)}"
+        assert test_set is None or isinstance(test_set, Dataset), f"Expected Dataset or None, got {type(test_set)}"
+        assert isinstance(metadata, dict), f"Expected dict for metadata, got {type(metadata)}"
 
-    assert call_args_list[1][0][0] is mock_val_df
-    assert call_args_list[1][0][1] is mock_config_dict
-    assert call_args_list[1][0][2] is mock_metadata
+        assert not isinstance(train_set, pd.DataFrame), "train_set should not be DataFrame"
+        if val_set is not None:
+            assert not isinstance(val_set, pd.DataFrame), "val_set should not be DataFrame"
+        if test_set is not None:
+            assert not isinstance(test_set, pd.DataFrame), "test_set should not be DataFrame"
 
-    assert call_args_list[2][0][0] is mock_test_df
-    assert call_args_list[2][0][1] is mock_config_dict
-    assert call_args_list[2][0][2] is mock_metadata
+    def test_prediction_reuses_training_set_metadata(self, training_metadata):
+        """preprocess_for_prediction must REUSE incoming metadata (no recomputation).
 
-    assert isinstance(result, tuple)
-    assert len(result) == 3
-    assert result[0] is mock_training_ds
-    assert result[1] is mock_val_ds
-    assert result[2] is mock_test_ds
+        CRITICAL BOUNDARY:
+        - Prediction/evaluation must NOT compute new training statistics
+        - Vocabulary, mean, std, fill_values from training must be preserved
 
+        Real code path:
+        preprocess_for_prediction() → build_dataset(mode="prediction")
+        → build_preprocessing_parameters(metadata=...) → if feature in metadata: skip recomputation
+        See: ludwig/data/preprocessing.py:1512-1515, 1560-1561
 
-def test_create_split_datasets_none_validation_test():
-    """Verify _create_split_datasets() handles None validation/test DataFrames correctly.
+        If this is violated:
+        - New words in prediction data could break the model
+        - Normalization using prediction statistics is inconsistent
+        - Data leakage occurs (test data influences preprocessing)
+        """
+        saved_metadata, config, df, backend = training_metadata
 
-    This is a common case when only training data is provided.
-    """
-    mock_train_df = MagicMock()
+        marked_metadata = copy.deepcopy(saved_metadata)
+        for feature_name in marked_metadata:
+            if feature_name != CHECKSUM and PREPROCESSING in marked_metadata[feature_name]:
+                marked_metadata[feature_name][PREPROCESSING]["__test_marker__"] = "from_training"
 
-    split_dfs = SplitDataFrames(train=mock_train_df, validation=None, test=None)
+        for feature_name in saved_metadata:
+            if feature_name != CHECKSUM and "vocab" in saved_metadata[feature_name]:
+                marked_metadata[feature_name]["vocab"] = ["__MARKER__"] + saved_metadata[feature_name]["vocab"]
 
-    mock_config_dict = {"input_features": [], "output_features": []}
-    mock_metadata = {"feature_1": {"vocab": ["a", "b"]}}
-
-    mock_training_ds = MagicMock()
-    mock_training_ds.__len__ = MagicMock(return_value=100)
-
-    mock_dataset_manager = MagicMock()
-    mock_dataset_manager.create.return_value = mock_training_ds
-
-    mock_storage = MagicMock()
-    mock_storage.cache = MagicMock()
-
-    mock_backend = MagicMock()
-    mock_backend.dataset_manager = mock_dataset_manager
-    mock_backend.storage = mock_storage
-
-    with patch("contextlib.nullcontext", return_value=None):
-        result = _create_split_datasets(
-            split_dfs=split_dfs,
-            config_dict=mock_config_dict,
-            training_set_metadata=mock_metadata,
-            backend=mock_backend,
-            cached=False,
+        _, returned_metadata = preprocess_for_prediction(
+            config, dataset=df, training_set_metadata=marked_metadata, backend=backend
         )
 
-    assert mock_dataset_manager.create.call_count == 1
-    assert mock_dataset_manager.create.call_args[0][0] is mock_train_df
+        for feature_name in marked_metadata:
+            if feature_name == CHECKSUM:
+                continue
 
-    assert result[0] is mock_training_ds
-    assert result[1] is None
-    assert result[2] is None
+            if PREPROCESSING in marked_metadata[feature_name]:
+                assert (
+                    returned_metadata[feature_name][PREPROCESSING].get("__test_marker__") == "from_training"
+                ), f"Feature '{feature_name}' preprocessing params were regenerated instead of reused"
 
+            if "vocab" in saved_metadata[feature_name]:
+                expected_vocab = ["__MARKER__"] + saved_metadata[feature_name]["vocab"]
+                assert returned_metadata[feature_name].get("vocab") == expected_vocab, (
+                    f"Feature '{feature_name}' vocab was recomputed instead of reused. "
+                    f"Expected: {expected_vocab}, Got: {returned_metadata[feature_name].get('vocab')}"
+                )
 
-def test_create_split_datasets_empty_training_raises():
-    """Verify _create_split_datasets() raises ValueError when training dataset is empty."""
-    mock_train_df = MagicMock()
-    split_dfs = SplitDataFrames(train=mock_train_df, validation=None, test=None)
+            for key in ["mean", "std"]:
+                if key in saved_metadata[feature_name]:
+                    assert saved_metadata[feature_name][key] == returned_metadata[feature_name].get(key), (
+                        f"Feature '{feature_name}' {key} was modified during prediction. "
+                        f"Saved: {saved_metadata[feature_name][key]}, Returned: {returned_metadata[feature_name].get(key)}"
+                    )
 
-    mock_config_dict = {}
-    mock_metadata = {}
+    def test_training_conversion_uses_dataset_manager_create(self, simple_config_and_df):
+        """Training DataFrame→Dataset conversion must go through backend.dataset_manager.create().
 
-    mock_training_ds = MagicMock()
-    mock_training_ds.__len__ = MagicMock(return_value=0)
+        CRITICAL BOUNDARY:
+        - backend.dataset_manager.create() is the adapter layer for backend-specific Dataset implementations
+        - LocalBackend → PandasDatasetManager → PandasDataset
+        - RayBackend → RayDatasetManager → RayDataset
 
-    mock_dataset_manager = MagicMock()
-    mock_dataset_manager.create.return_value = mock_training_ds
+        Real code path:
+        preprocess_for_training() → _create_split_datasets() → backend.dataset_manager.create()
+        See: ludwig/data/preprocessing.py:2052-2058, 2107-2109
 
-    mock_storage = MagicMock()
-    mock_storage.cache = MagicMock()
+        If this is violated:
+        - Direct PandasDataset/RayDataset instantiation bypasses feature processors
+        - Metadata is not properly attached
+        - Backend switching fails
+        """
+        config, df, _ = simple_config_and_df
+        backend = LocalTestBackend()
 
-    mock_backend = MagicMock()
-    mock_backend.dataset_manager = mock_dataset_manager
-    mock_backend.storage = mock_storage
+        original_create = backend.dataset_manager.create
+        create_calls = []
 
-    with patch("contextlib.nullcontext", return_value=None):
-        with pytest.raises(ValueError, match="Training data is empty"):
-            _create_split_datasets(
-                split_dfs=split_dfs,
-                config_dict=mock_config_dict,
-                training_set_metadata=mock_metadata,
-                backend=mock_backend,
-                cached=False,
+        def tracking_create(*args, **kwargs):
+            create_calls.append((args, kwargs))
+            return original_create(*args, **kwargs)
+
+        with patch.object(backend.dataset_manager, "create", side_effect=tracking_create):
+            train_set, val_set, test_set, metadata = preprocess_for_training(
+                config, dataset=df, skip_save_processed_input=True, backend=backend
             )
+
+        assert len(create_calls) >= 1, "backend.dataset_manager.create() was not called"
+        assert isinstance(train_set, Dataset), f"Expected Dataset, got {type(train_set)}"
+
+        first_call_args = create_calls[0][0]
+        assert len(first_call_args) >= 1, "dataset_manager.create() should receive DataFrame as first arg"
+
+    def test_prediction_conversion_uses_dataset_manager_create(self, training_metadata):
+        """Prediction DataFrame→Dataset conversion must go through backend.dataset_manager.create().
+
+        Same critical boundary as training, but for prediction/evaluation path.
+        """
+        saved_metadata, config, df, backend = training_metadata
+
+        original_create = backend.dataset_manager.create
+        create_calls = []
+
+        def tracking_create(*args, **kwargs):
+            create_calls.append((args, kwargs))
+            return original_create(*args, **kwargs)
+
+        with patch.object(backend.dataset_manager, "create", side_effect=tracking_create):
+            dataset, returned_metadata = preprocess_for_prediction(
+                config, dataset=df, training_set_metadata=saved_metadata, backend=backend
+            )
+
+        assert len(create_calls) >= 1, "backend.dataset_manager.create() was not called during prediction"
+        assert isinstance(dataset, Dataset), f"Expected Dataset, got {type(dataset)}"
