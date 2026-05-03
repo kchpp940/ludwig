@@ -1,9 +1,6 @@
-from typing import Optional
-
 from ludwig.api_annotations import DeveloperAPI
 from ludwig.constants import RANDOM
 from ludwig.schema import utils as schema_utils
-from ludwig.schema.drift_diagnostics import DriftDiagnosticsConfig, DriftDiagnosticsField
 from ludwig.schema.metadata import PREPROCESSING_METADATA
 from ludwig.schema.split import BaseSplitConfig, SplitDataclassField
 
@@ -55,8 +52,6 @@ class PreprocessingConfig(schema_utils.LudwigBaseConfig):
         "If not set, the total length of the merged input and target token sequences will be used.",
         parameter_metadata=PREPROCESSING_METADATA["global_max_sequence_length"],
     )
-
-    drift_diagnostics: Optional[DriftDiagnosticsConfig] = DriftDiagnosticsField()
 
 
 @DeveloperAPI
