@@ -70,3 +70,26 @@ class ConfigValidationError(LudwigError, ValueError):
 
     def __reduce__(self):
         return type(self), (self.message,)
+
+
+@PublicAPI
+class DriftDiagnosticsError(LudwigError, ValueError):
+    """Exception raised when drift diagnostics detects critical issues in strict mode.
+
+    This error is raised when:
+    - Strict mode is enabled in drift_diagnostics config
+    - Critical drift is detected in one or more features
+    - The data split quality is deemed insufficient for training
+
+    Attributes:
+        message - An error message describing the drift issues detected
+        diagnostics_result - The full DriftDiagnosticsResult with details
+    """
+
+    def __init__(self, message: str, diagnostics_result: dict | None = None):
+        self.message = message
+        self.diagnostics_result = diagnostics_result
+        super().__init__(message)
+
+    def __reduce__(self):
+        return type(self), (self.message, self.diagnostics_result)

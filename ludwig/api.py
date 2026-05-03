@@ -59,9 +59,15 @@ from ludwig.constants import (
 )
 from ludwig.data.cache.types import CacheableDataset
 from ludwig.data.dataset.base import Dataset
+from ludwig.data.drift_diagnostics import (
+    DriftDiagnosticsConfig,
+    DriftDiagnosticsResult,
+    run_drift_diagnostics,
+)
 from ludwig.data.postprocessing import convert_predictions, postprocess
 from ludwig.data.preprocessing import load_metadata, preprocess_for_prediction, preprocess_for_training
 from ludwig.datasets import load_dataset_uris
+from ludwig.error import DriftDiagnosticsError
 from ludwig.features.feature_registries import update_config_with_metadata, update_config_with_model
 from ludwig.features.timeseries_feature import incremental_time_delay_embedding
 from ludwig.globals import (
@@ -655,6 +661,21 @@ class LudwigModel:
 
                 logger.info("\nDataset Statistics")
                 logger.info(tabulate(dataset_statistics, headers="firstrow", tablefmt="fancy_grid"))
+
+                drift_diagnostics_result = self._run_drift_diagnostics(
+                    training_set=training_set,
+                    validation_set=validation_set,
+                    test_set=test_set,
+                    output_directory=output_directory,
+                    skip_save_training_statistics=skip_save_training_statistics,
+                )
+
+                if drift_diagnostics_result and drift_diagnostics_result.strict_mode_violation:
+                    raise DriftDiagnosticsError(
+                        "Drift diagnostics detected critical issues in strict mode. "
+                        "Review the diagnostics report and address data quality issues before training.",
+                        diagnostics_result=drift_diagnostics_result.to_dict(),
+                    )
 
             for callback in self.callbacks:
                 callback.on_train_init(
@@ -1327,6 +1348,50 @@ class LudwigModel:
             split=split,
             include_outputs=True,
         )
+
+        if self.backend.is_coordinator():
+            drift_diagnostics_config = getattr(self.config_obj.preprocessing, "drift_diagnostics", None)
+            if drift_diagnostics_config and drift_diagnostics_config.enabled:
+                print_boxed("EVALUATION DRIFT DIAGNOSTICS")
+                logger.info("Running drift diagnostics between evaluation data and training data...")
+
+                try:
+                    all_features = list(self.config_obj.input_features) + list(self.config_obj.output_features)
+                    input_features_dicts = [f.to_dict() for f in self.config_obj.input_features]
+                    output_features_dicts = [f.to_dict() for f in self.config_obj.output_features]
+
+                    eval_df = dataset.to_df(features=all_features)
+
+                    eval_diagnostics_result = run_drift_diagnostics(
+                        train_data=eval_df,
+                        validation_data=None,
+                        test_data=None,
+                        input_features=input_features_dicts,
+                        output_features=output_features_dicts,
+                        config=drift_diagnostics_config,
+                        training_set_metadata=self.training_set_metadata,
+                        comparison_mode="single",
+                    )
+
+                    logger.info(eval_diagnostics_result.get_summary())
+
+                    if not (skip_save_predictions and skip_save_eval_stats):
+                        diagnostics_file = os.path.join(output_directory, "evaluation_drift_diagnostics.json")
+                        save_json(diagnostics_file, eval_diagnostics_result.to_dict())
+                        logger.info(f"Evaluation drift diagnostics saved to: {diagnostics_file}")
+
+                    if drift_diagnostics_config.strict and eval_diagnostics_result.strict_mode_violation:
+                        raise DriftDiagnosticsError(
+                            "Evaluation drift diagnostics detected critical issues in strict mode. "
+                            "Evaluation data significantly differs from training data distribution.",
+                            diagnostics_result=eval_diagnostics_result.to_dict(),
+                        )
+
+                except DriftDiagnosticsError:
+                    raise
+                except Exception as e:
+                    logger.warning(f"Error running evaluation drift diagnostics: {e}")
+                    logger.debug(traceback.format_exc())
 
         # Fallback to use eval_batch_size or batch_size if not provided
         if batch_size is None:
@@ -2179,6 +2244,87 @@ class LudwigModel:
             backend=self.backend,
             callbacks=self.callbacks + (callbacks or []),
         )
+
+    def _run_drift_diagnostics(
+        self,
+        training_set: Dataset,
+        validation_set: Dataset | None,
+        test_set: Dataset | None,
+        output_directory: str | None = None,
+        skip_save_training_statistics: bool = False,
+    ) -> DriftDiagnosticsResult | None:
+        """Run feature drift and data split quality diagnostics.
+
+        This method analyzes the training, validation, and test splits for:
+        - Feature distribution shifts (PSI, KS test, Chi-square test)
+        - Missing value ratio changes
+        - Category long-tail distribution shifts
+        - Numerical feature outlier and mean/std shifts
+        - Target column distribution differences
+
+        Results are logged and saved to the output directory.
+        If strict mode is enabled and critical drift is detected,
+        a DriftDiagnosticsError will be raised by the caller.
+
+        Args:
+            training_set: Training dataset
+            validation_set: Validation dataset (optional)
+            test_set: Test dataset (optional)
+            output_directory: Directory to save diagnostics results (optional)
+            skip_save_training_statistics: Whether to skip saving results
+
+        Returns:
+            DriftDiagnosticsResult if diagnostics were run, None otherwise
+        """
+        drift_diagnostics_config = getattr(self.config_obj.preprocessing, "drift_diagnostics", None)
+
+        if drift_diagnostics_config is None:
+            return None
+
+        if isinstance(drift_diagnostics_config, dict):
+            drift_diagnostics_config = DriftDiagnosticsConfig(
+                **{k: v for k, v in drift_diagnostics_config.items() if hasattr(DriftDiagnosticsConfig, k)}
+            )
+
+        if not drift_diagnostics_config.enabled:
+            logger.debug("Drift diagnostics are disabled in config")
+            return None
+
+        print_boxed("DRIFT DIAGNOSTICS")
+        logger.info("Running feature drift and data split quality diagnostics...")
+
+        try:
+            all_features = list(self.config_obj.input_features) + list(self.config_obj.output_features)
+            input_features_dicts = [f.to_dict() for f in self.config_obj.input_features]
+            output_features_dicts = [f.to_dict() for f in self.config_obj.output_features]
+
+            train_df = training_set.to_df(features=all_features)
+            val_df = validation_set.to_df(features=all_features) if validation_set is not None else None
+            test_df = test_set.to_df(features=all_features) if test_set is not None else None
+
+            diagnostics_result = run_drift_diagnostics(
+                train_data=train_df,
+                validation_data=val_df,
+                test_data=test_df,
+                input_features=input_features_dicts,
+                output_features=output_features_dicts,
+                config=drift_diagnostics_config,
+                training_set_metadata=self.training_set_metadata,
+            )
+
+            logger.info(diagnostics_result.get_summary())
+
+            if output_directory and not skip_save_training_statistics:
+                diagnostics_file = os.path.join(output_directory, "drift_diagnostics.json")
+                save_json(diagnostics_file, diagnostics_result.to_dict())
+                logger.info(f"Drift diagnostics saved to: {diagnostics_file}")
+
+            return diagnostics_result
+
+        except Exception as e:
+            logger.warning(f"Error running drift diagnostics: {e}")
+            logger.debug(traceback.format_exc())
+            return None
 
     def _check_initialization(self):
         missing = []
